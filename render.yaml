@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: tnea-career-insight-navigator
+    runtime: python
+    repo: https://github.com/sanjisenthil15/TNEA-Project
+    branch: main
+    autoDeployTrigger: checksPass
+    plan: free
+    buildCommand: pip install -r requirements.txt && python scripts/ingest_knowledge.py
+    startCommand: gunicorn -c gunicorn.conf.py app:app
+    healthCheckPath: /health
+    envVars:
+      - key: FLASK_ENV
+        value: production
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_VAULT_BUCKET
+        value: student-vault
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY_2
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: FALLBACK_AI_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        value: https://generativelanguage.googleapis.com/v1beta/openai/
+      - key: OPENAI_MODEL
+        value: gemini-3.8-flash
+      - key: FALLBACK_AI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: TAVILY_API_KEY
+        sync: false

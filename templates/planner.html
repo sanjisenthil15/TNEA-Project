@@ -71,6 +71,7 @@
     <!-- Planner Card Form -->
     <div class="card border-0 shadow-lg rounded-4 p-4 p-md-5 bg-white">
         <form action="/recommend" method="POST" id="plannerForm" novalidate>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
             <h6 class="fw-bold text-primary mb-3 mt-2" style="font-family:'Outfit', sans-serif; font-size:0.85rem; letter-spacing:0.05em; text-transform:uppercase;">
                 01 Your Profile

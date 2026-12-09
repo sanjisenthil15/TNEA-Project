@@ -31,23 +31,182 @@ JOIN RULE (applied everywhere):
 =============================================================
 """
 
+import os
+import re
+import json
+import logging
 import sqlite3
 from pathlib import Path
 
+logger = logging.getLogger("tnea_database")
+
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH  = BASE_DIR / "database" / "tnea.db"
+DB_PATH = BASE_DIR / "database" / "tnea.db"
+REFERENCE_DB_PATH = BASE_DIR / "database" / "tnea_reference.db"
+
+_AUTO_ID_TABLES = {
+    "users",
+    "student_profiles",
+    "career_conversations",
+    "career_messages",
+    "user_choice_list",
+    "user_counselling_checklist",
+    "orders",
+    "student_documents",
+}
+
+
+class _CompatRow(dict):
+    """Dict row supporting both key lookup (row['col']) and positional index (row[0])."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _translate_qmarks_to_percent_s(sql: str) -> str:
+    """Convert SQLite '?' placeholders to psycopg2 '%s' outside single-quoted literals."""
+    out = []
+    in_single_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_single_quote and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_single_quote = not in_single_quote
+        elif ch == "?" and not in_single_quote:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _PgCursorWrapper:
+    """Cursor wrapper aligning psycopg2 cursor behavior with sqlite3.Cursor."""
+
+    def __init__(self, pg_cursor):
+        self._cur = pg_cursor
+        self.lastrowid = None
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+    def execute(self, sql: str, params=None):
+        pg_sql = _translate_qmarks_to_percent_s(sql.strip())
+        m = re.match(r"^\s*INSERT\s+INTO\s+([a-zA-Z_][a-zA-Z0-9_]*)", pg_sql, re.IGNORECASE)
+        wants_returning = (
+            m is not None
+            and m.group(1).lower() in _AUTO_ID_TABLES
+            and "returning" not in pg_sql.lower()
+        )
+        if wants_returning:
+            pg_sql = pg_sql.rstrip(";") + " RETURNING id"
+
+        if params is not None:
+            self._cur.execute(pg_sql, tuple(params) if isinstance(params, list) else params)
+        else:
+            self._cur.execute(pg_sql)
+
+        if wants_returning:
+            row = self._cur.fetchone()
+            self.lastrowid = row[0] if row else None
+        else:
+            self.lastrowid = None
+        return self
+
+    def fetchone(self):
+        row = self._cur.fetchone()
+        if row is None:
+            return None
+        cols = [d[0] for d in self._cur.description] if self._cur.description else []
+        return _CompatRow(zip(cols, row))
+
+    def fetchall(self):
+        rows = self._cur.fetchall()
+        cols = [d[0] for d in self._cur.description] if self._cur.description else []
+        return [_CompatRow(zip(cols, r)) for r in rows]
+
+    def close(self):
+        self._cur.close()
+
+
+class _PgConnectionWrapper:
+    """Connection wrapper aligning psycopg2 connection behavior with sqlite3.Connection."""
+
+    def __init__(self, pg_conn):
+        self._conn = pg_conn
+
+    def cursor(self):
+        return _PgCursorWrapper(self._conn.cursor())
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+
+def is_postgres_enabled() -> bool:
+    """Returns True when DATABASE_URL is configured and no local TNEA_DB_PATH override is active."""
+    if os.environ.get("TNEA_DB_PATH", "").strip():
+        return False
+    db_url = os.environ.get("DATABASE_URL", "").strip()
+    return db_url.startswith("postgres://") or db_url.startswith("postgresql://")
+
+
+def _get_reference_db_path() -> Path:
+    override = os.environ.get("TNEA_DB_PATH", "").strip()
+    if override:
+        return Path(override)
+    ref_override = os.environ.get("TNEA_REFERENCE_DB_PATH", "").strip()
+    if ref_override:
+        return Path(ref_override)
+    if is_postgres_enabled() and REFERENCE_DB_PATH.exists():
+        return REFERENCE_DB_PATH
+    return DB_PATH
 
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+    """Returns a SQLite connection to the TNEA college reference database (or local dev DB)."""
+    db_path = _get_reference_db_path()
+    conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     return conn
 
 
-print("=" * 60)
-print("Database Module Loaded")
-print("Database :", DB_PATH)
-print("=" * 60)
+def get_user_db_connection():
+    """
+    Returns a connection to the persistent user/student database.
+    Uses PostgreSQL (DATABASE_URL) in production, falling back to local SQLite in development/tests.
+    """
+    if is_postgres_enabled():
+        import psycopg2
+
+        dsn = os.environ["DATABASE_URL"].strip()
+        if dsn.startswith("postgres://"):
+            dsn = "postgresql://" + dsn[len("postgres://"):]
+        is_local = ("localhost" in dsn or "127.0.0.1" in dsn)
+        if "sslmode=" not in dsn and not is_local:
+            pg_conn = psycopg2.connect(dsn, sslmode="require", connect_timeout=10)
+        else:
+            pg_conn = psycopg2.connect(dsn, connect_timeout=10)
+        return _PgConnectionWrapper(pg_conn)
+
+    return get_connection()
+
+
+logger.info("Database Module Loaded (Ref DB: %s | Postgres: %s)", _get_reference_db_path(), is_postgres_enabled())
 
 
 # =============================================================
@@ -330,14 +489,20 @@ import json
 
 def init_auth_db():
     """
-    Initializes the users and student_profiles tables if they do not already exist.
+    Initializes all student/user tables if they do not already exist.
+    Works seamlessly on both PostgreSQL (production) and SQLite (local dev/test).
     Preserves all existing tables and data.
     """
-    conn = get_connection()
+    pg = is_postgres_enabled()
+    id_col = "SERIAL PRIMARY KEY" if pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    float_col = "DOUBLE PRECISION" if pg else "REAL"
+    blob_col = "BYTEA" if pg else "BLOB"
+
+    conn = get_user_db_connection()
     cursor = conn.cursor()
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_col},
             name TEXT NOT NULL,
             email TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
@@ -345,15 +510,15 @@ def init_auth_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS student_profiles (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_col},
             user_id INTEGER UNIQUE NOT NULL,
-            maths_marks REAL NOT NULL,
-            physics_marks REAL NOT NULL,
-            chemistry_marks REAL NOT NULL,
-            cs_bio_marks REAL,
-            cutoff REAL NOT NULL,
+            maths_marks {float_col} NOT NULL,
+            physics_marks {float_col} NOT NULL,
+            chemistry_marks {float_col} NOT NULL,
+            cs_bio_marks {float_col},
+            cutoff {float_col} NOT NULL,
             community TEXT NOT NULL,
             preferred_district TEXT,
             school_stream TEXT,
@@ -366,9 +531,9 @@ def init_auth_db():
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
     """)
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS career_conversations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_col},
             user_id INTEGER NOT NULL,
             title TEXT NOT NULL DEFAULT 'Career Guidance Session',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -376,9 +541,9 @@ def init_auth_db():
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
     """)
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS career_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_col},
             conversation_id INTEGER NOT NULL,
             role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
             content TEXT NOT NULL,
@@ -386,9 +551,9 @@ def init_auth_db():
             FOREIGN KEY (conversation_id) REFERENCES career_conversations(id)
         )
     """)
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS user_choice_list (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_col},
             user_id INTEGER NOT NULL,
             college_code INTEGER NOT NULL,
             branch_code TEXT NOT NULL,
@@ -398,9 +563,9 @@ def init_auth_db():
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
     """)
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS user_counselling_checklist (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_col},
             user_id INTEGER NOT NULL,
             item_key TEXT NOT NULL,
             is_completed INTEGER NOT NULL DEFAULT 0,
@@ -409,12 +574,12 @@ def init_auth_db():
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
     """)
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS orders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_col},
             user_id INTEGER NOT NULL,
             order_id TEXT UNIQUE NOT NULL,
-            amount REAL NOT NULL DEFAULT 200.0,
+            amount {float_col} NOT NULL DEFAULT 200.0,
             currency TEXT NOT NULL DEFAULT 'INR',
             status TEXT NOT NULL DEFAULT 'created',
             payment_id TEXT,
@@ -424,9 +589,9 @@ def init_auth_db():
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
     """)
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS student_documents (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_col},
             user_id INTEGER NOT NULL,
             document_type TEXT NOT NULL,
             original_filename TEXT NOT NULL,
@@ -439,6 +604,14 @@ def init_auth_db():
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
     """)
+    cursor.execute(f"""
+        CREATE TABLE IF NOT EXISTS student_document_blobs (
+            storage_key TEXT PRIMARY KEY,
+            mime_type TEXT NOT NULL,
+            file_data {blob_col} NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -448,7 +621,7 @@ def create_user(name: str, email: str, password_hash: str) -> int:
     Creates a new user record.
     Returns the newly generated user id.
     """
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO users (name, email, password_hash, is_premium)
@@ -466,7 +639,7 @@ def get_user_by_email(email: str):
     """
     if not email:
         return None
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT id, name, email, password_hash, is_premium, created_at
@@ -484,7 +657,7 @@ def get_user_by_id(user_id: int):
     """
     if not user_id:
         return None
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT id, name, email, password_hash, is_premium, created_at
@@ -507,7 +680,7 @@ def save_student_profile(user_id: int, profile_data: dict) -> bool:
     """
     Inserts or updates the student's career interest assessment profile.
     """
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
 
     assessment_answers_json = json.dumps(profile_data.get("assessment_answers", {}))
@@ -562,7 +735,7 @@ def get_student_profile(user_id: int):
     """
     if not user_id:
         return None
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT sp.*, u.name, u.email, u.is_premium
@@ -601,7 +774,7 @@ def get_or_create_active_conversation(user_id: int) -> dict:
     """
     if not user_id:
         return None
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT * FROM career_conversations
@@ -634,7 +807,7 @@ def create_new_conversation(user_id: int, title: str = "Career Guidance Session"
     """
     if not user_id:
         return None
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO career_conversations (user_id, title)
@@ -654,7 +827,7 @@ def get_conversation_by_id(conversation_id: int, user_id: int):
     """
     if not conversation_id or not user_id:
         return None
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT * FROM career_conversations
@@ -677,7 +850,7 @@ def add_message(conversation_id: int, user_id: int, role: str, content: str) -> 
     if not conv:
         return None
 
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO career_messages (conversation_id, role, content)
@@ -708,7 +881,7 @@ def get_conversation_messages(conversation_id: int, user_id: int) -> list:
     if not conv:
         return []
 
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT id, conversation_id, role, content, created_at
@@ -732,7 +905,7 @@ def clear_conversation_messages(conversation_id: int, user_id: int) -> bool:
     if not conv:
         return False
 
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         DELETE FROM career_messages
@@ -754,7 +927,7 @@ def get_user_conversations(user_id: int) -> list:
     """
     if not user_id:
         return []
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT c.*, 
@@ -778,7 +951,7 @@ def update_conversation_title(conversation_id: int, user_id: int, title: str) ->
     conv = get_conversation_by_id(conversation_id, user_id)
     if not conv:
         return False
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         UPDATE career_conversations
@@ -799,7 +972,7 @@ def delete_conversation(conversation_id: int, user_id: int) -> bool:
     conv = get_conversation_by_id(conversation_id, user_id)
     if not conv:
         return False
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM career_messages WHERE conversation_id = ?", (conversation_id,))
     cursor.execute("DELETE FROM career_conversations WHERE id = ?", (conversation_id,))
@@ -817,52 +990,69 @@ def delete_conversation(conversation_id: int, user_id: int) -> bool:
 def get_user_choice_list(user_id: int) -> list:
     """
     Retrieves the organized preference list for a specific student,
-    enriched with college info, branch names, and historical cutoffs.
+    enriched with college info, branch names, and historical cutoffs
+    from the read-only reference database.
     """
     if not user_id:
         return []
 
-    conn = get_connection()
-    cursor = conn.cursor()
-
-    cursor.execute("""
-        SELECT
-            ucl.id,
-            ucl.user_id,
-            ucl.college_code,
-            ucl.branch_code,
-            ucl.preference_order,
-            ucl.created_at,
-            c.college_name,
-            c.college_type,
-            ci.district,
-            ci.taluk,
-            ci.autonomous,
-            b.branch_name
-        FROM user_choice_list ucl
-        LEFT JOIN colleges c ON c.college_code = ucl.college_code
-        LEFT JOIN college_info ci ON ci.college_code = ucl.college_code
-        LEFT JOIN branches b ON b.college_code = ucl.college_code AND b.branch_code = ucl.branch_code
-        WHERE ucl.user_id = ?
-        ORDER BY ucl.preference_order ASC, ucl.id ASC
+    user_conn = get_user_db_connection()
+    user_cursor = user_conn.cursor()
+    user_cursor.execute("""
+        SELECT id, user_id, college_code, branch_code, preference_order, created_at
+        FROM user_choice_list
+        WHERE user_id = ?
+        ORDER BY preference_order ASC, id ASC
     """, (user_id,))
+    rows = [dict(r) for r in user_cursor.fetchall()]
+    user_conn.close()
 
-    rows = [dict(r) for r in cursor.fetchall()]
+    if not rows:
+        return []
 
-    # Enrich each choice item with historical cutoff data (2023-2025)
+    ref_conn = get_connection()
+    ref_cursor = ref_conn.cursor()
     for item in rows:
         c_code = item["college_code"]
         b_code = item["branch_code"]
-        cursor.execute("""
+
+        ref_cursor.execute("""
+            SELECT c.college_name, c.college_type, ci.district, ci.taluk, ci.autonomous
+            FROM colleges c
+            LEFT JOIN college_info ci ON ci.college_code = c.college_code
+            WHERE c.college_code = ?
+        """, (c_code,))
+        col_row = ref_cursor.fetchone()
+        if col_row:
+            item["college_name"] = col_row["college_name"]
+            item["college_type"] = col_row["college_type"]
+            item["district"] = col_row["district"]
+            item["taluk"] = col_row["taluk"]
+            item["autonomous"] = col_row["autonomous"]
+        else:
+            item["college_name"] = None
+            item["college_type"] = None
+            item["district"] = None
+            item["taluk"] = None
+            item["autonomous"] = None
+
+        ref_cursor.execute("""
+            SELECT branch_name FROM branches
+            WHERE college_code = ? AND branch_code = ?
+            LIMIT 1
+        """, (c_code, b_code))
+        br_row = ref_cursor.fetchone()
+        item["branch_name"] = br_row["branch_name"] if br_row else None
+
+        ref_cursor.execute("""
             SELECT year, oc, bc, bcm, mbc, sc, sca, st
             FROM cutoffs
             WHERE college_code = ? AND branch_code = ?
             ORDER BY year DESC
         """, (c_code, b_code))
-        cutoffs = [dict(cr) for cr in cursor.fetchall()]
-        item["historical_cutoffs"] = cutoffs
+        item["historical_cutoffs"] = [dict(cr) for cr in ref_cursor.fetchall()]
 
-    conn.close()
+    ref_conn.close()
     return rows
 
 
@@ -877,7 +1067,7 @@ def add_to_choice_list(user_id: int, college_code: int, branch_code: str) -> dic
 
     branch_code = branch_code.strip().upper()
 
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
 
     # Check if this exact combination is already present for this student
@@ -932,7 +1122,7 @@ def remove_from_choice_list(user_id: int, college_code: int, branch_code: str) -
 
     branch_code = branch_code.strip().upper()
 
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
 
     cursor.execute("""
@@ -968,7 +1158,7 @@ def reorder_choice_list(user_id: int, ordered_items: list) -> bool:
     if not user_id or not ordered_items:
         return False
 
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
 
     for idx, item in enumerate(ordered_items, start=1):
@@ -992,7 +1182,7 @@ def clear_user_choice_list(user_id: int) -> bool:
     """
     if not user_id:
         return False
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM user_choice_list WHERE user_id = ?", (user_id,))
     conn.commit()
@@ -1032,7 +1222,7 @@ def get_user_checklist(user_id: int) -> dict:
     if not user_id:
         return {}
 
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT item_key, is_completed
@@ -1053,7 +1243,7 @@ def toggle_checklist_item(user_id: int, item_key: str, is_completed: bool) -> bo
     if not user_id or not item_key:
         return False
 
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO user_counselling_checklist (user_id, item_key, is_completed, updated_at)
@@ -1079,7 +1269,7 @@ def create_payment_order(user_id: int, order_id: str, amount: float = 200.0, cur
     if not user_id or not order_id:
         return {"success": False, "message": "Missing user or order ID."}
 
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO orders (user_id, order_id, amount, currency, status, created_at)
@@ -1101,32 +1291,36 @@ def create_payment_order(user_id: int, order_id: str, amount: float = 200.0, cur
 def verify_and_activate_premium(user_id: int, order_id: str, payment_id: str = None, signature: str = None) -> bool:
     """
     Performs server-side payment verification and activates Premium entitlement in the database.
+    Requires a valid pending (or already paid) order belonging strictly to user_id.
     Updates users.is_premium = 1 and orders record to 'paid'.
     """
     if not user_id or not order_id:
         return False
 
-    conn = get_connection()
+    clean_order_id = order_id.strip()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
 
-    # 1. Update or create order record
     cursor.execute("""
-        UPDATE orders
-        SET status = 'paid',
-            payment_id = ?,
-            signature = ?,
-            verified_at = CURRENT_TIMESTAMP
+        SELECT id, status FROM orders
         WHERE user_id = ? AND order_id = ?
-    """, (payment_id or f"pay_{order_id}", signature or "sig_verified", user_id, order_id.strip()))
+    """, (user_id, clean_order_id))
+    order_row = cursor.fetchone()
+    if not order_row:
+        conn.close()
+        return False
 
-    # If order didn't exist prior, insert as completed
-    if cursor.rowcount == 0:
+    if order_row["status"] != "paid":
         cursor.execute("""
-            INSERT INTO orders (user_id, order_id, amount, currency, status, payment_id, signature, created_at, verified_at)
-            VALUES (?, ?, 200.0, 'INR', 'paid', ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-        """, (user_id, order_id.strip(), payment_id or f"pay_{order_id}", signature or "sig_verified"))
+            UPDATE orders
+            SET status = 'paid',
+                payment_id = ?,
+                signature = ?,
+                verified_at = CURRENT_TIMESTAMP
+            WHERE user_id = ? AND order_id = ?
+        """, (payment_id or f"pay_{clean_order_id}", signature or "sig_verified", user_id, clean_order_id))
 
-    # 2. Activate user premium entitlement
+    # Activate user premium entitlement
     cursor.execute("""
         UPDATE users
         SET is_premium = 1
@@ -1144,7 +1338,7 @@ def set_user_premium_status(user_id: int, is_premium: bool) -> bool:
     """
     if not user_id:
         return False
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         UPDATE users
@@ -1162,7 +1356,7 @@ def get_user_payment_history(user_id: int) -> list:
     """
     if not user_id:
         return []
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT id, user_id, order_id, amount, currency, status, payment_id, created_at, verified_at
@@ -1186,7 +1380,7 @@ def get_user_documents(user_id: int) -> list:
     """
     if not user_id:
         return []
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT id, user_id, document_type, original_filename, storage_key, mime_type, file_size, uploaded_at, updated_at
@@ -1206,7 +1400,7 @@ def get_user_document_by_id(user_id: int, doc_id: int) -> dict | None:
     """
     if not user_id or not doc_id:
         return None
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT id, user_id, document_type, original_filename, storage_key, mime_type, file_size, uploaded_at, updated_at
@@ -1224,7 +1418,7 @@ def get_user_document_by_type(user_id: int, document_type: str) -> dict | None:
     """
     if not user_id or not document_type:
         return None
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT id, user_id, document_type, original_filename, storage_key, mime_type, file_size, uploaded_at, updated_at
@@ -1239,12 +1433,12 @@ def get_user_document_by_type(user_id: int, document_type: str) -> dict | None:
 def save_or_replace_user_document(user_id: int, document_type: str, original_filename: str, storage_key: str, mime_type: str, file_size: int) -> dict:
     """
     Saves a new document or updates/replaces an existing document for the user & document_type.
-    Returns a dict with the new document record and any previous storage_key that should be removed from disk.
+    Returns a dict with the new document record and any previous storage_key that should be removed from storage.
     """
     if not user_id or not document_type or not storage_key:
         raise ValueError("Invalid parameters for saving document")
     
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     
     # Check if a document of this type already exists for the user
@@ -1291,12 +1485,12 @@ def save_or_replace_user_document(user_id: int, document_type: str, original_fil
 def delete_user_document(user_id: int, doc_id: int) -> dict | None:
     """
     Deletes a user's document record from the database.
-    Returns the deleted document data (including storage_key) so the file can be cleaned up from disk,
+    Returns the deleted document data (including storage_key) so the file can be cleaned up from storage,
     or None if not found or unauthorized.
     """
     if not user_id or not doc_id:
         return None
-    conn = get_connection()
+    conn = get_user_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
         SELECT id, user_id, document_type, original_filename, storage_key, mime_type, file_size
@@ -1313,4 +1507,78 @@ def delete_user_document(user_id: int, doc_id: int) -> dict | None:
     conn.commit()
     conn.close()
     return deleted_doc
+
+
+def save_vault_blob(storage_key: str, mime_type: str, file_bytes: bytes) -> None:
+    """Stores a private document blob in the user database as persistent fallback."""
+    conn = get_user_db_connection()
+    cursor = conn.cursor()
+    payload = bytes(file_bytes)
+    if is_postgres_enabled():
+        import psycopg2
+        payload = psycopg2.Binary(payload)
+    cursor.execute("""
+        INSERT INTO student_document_blobs (storage_key, mime_type, file_data, updated_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(storage_key) DO UPDATE SET
+            mime_type = excluded.mime_type,
+            file_data = excluded.file_data,
+            updated_at = CURRENT_TIMESTAMP
+    """, (storage_key, mime_type, payload))
+    conn.commit()
+    conn.close()
+
+
+def get_vault_blob(storage_key: str) -> bytes | None:
+    """Retrieves a private document blob from the user database."""
+    conn = get_user_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT file_data FROM student_document_blobs WHERE storage_key = ?
+    """, (storage_key,))
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        return None
+    data = row["file_data"]
+    return bytes(data) if data is not None else None
+
+
+def delete_vault_blob(storage_key: str) -> None:
+    """Deletes a private document blob from the user database."""
+    conn = get_user_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM student_document_blobs WHERE storage_key = ?", (storage_key,))
+    conn.commit()
+    conn.close()
+
+
+def check_db_health() -> dict:
+    """Verifies connectivity to both the reference DB and user DB."""
+    status = {"reference_db": "error", "user_db": "error", "user_db_backend": "postgres" if is_postgres_enabled() else "sqlite"}
+    ref_conn = None
+    try:
+        ref_conn = get_connection()
+        ref_cur = ref_conn.cursor()
+        ref_cur.execute("SELECT COUNT(*) FROM colleges")
+        count = ref_cur.fetchone()[0]
+        if count > 0:
+            status["reference_db"] = "ok"
+            status["colleges_count"] = count
+    finally:
+        if ref_conn:
+            ref_conn.close()
+
+    user_conn = None
+    try:
+        user_conn = get_user_db_connection()
+        user_cur = user_conn.cursor()
+        user_cur.execute("SELECT 1")
+        user_cur.fetchone()
+        status["user_db"] = "ok"
+    finally:
+        if user_conn:
+            user_conn.close()
+
+    return status
 

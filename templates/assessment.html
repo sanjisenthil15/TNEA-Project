@@ -39,6 +39,7 @@
                 {% endif %}
 
                 <form id="assessmentForm" method="POST" action="{{ url_for('submit_assessment') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
                     <!-- ════════════════════════════════════════════════════════ -->
                     <!-- STEP 1: Academic Profile & 12th Marks -->

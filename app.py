@@ -19,11 +19,30 @@ from flask import (
 )
 
 import os
+import io
 import re
 import uuid
+import hmac
+import time
+import hashlib
+import secrets
+import logging
+import threading
+from collections import defaultdict, deque
+from datetime import timedelta
 from functools import wraps
+from dotenv import load_dotenv
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+)
+logger = logging.getLogger("tnea_app")
 
 # Import our modules
 from models.database import (
@@ -67,7 +86,16 @@ from models.database import (
     get_user_document_by_id,
     get_user_document_by_type,
     save_or_replace_user_document,
-    delete_user_document
+    delete_user_document,
+    check_db_health
+)
+
+from models.vault_storage import (
+    LOCAL_VAULT_DIR,
+    save_vault_file,
+    read_vault_file,
+    remove_vault_file,
+    get_vault_backend_name
 )
 
 from models.recommender import (
@@ -92,12 +120,35 @@ from models.resources import (
 )
 
 # --------------------------------------------------
-# Flask App
+# Flask App & Production Configuration
 # --------------------------------------------------
 
 app = Flask(__name__)
 
-app.config["SECRET_KEY"] = "tnea-ai-career-advisor-secure-key-2026"
+IS_PRODUCTION = (
+    os.environ.get("RENDER", "").strip().lower() == "true"
+    or os.environ.get("FLASK_ENV", "").strip().lower() == "production"
+)
+
+_env_secret_key = os.environ.get("SECRET_KEY", "").strip()
+if not _env_secret_key:
+    if IS_PRODUCTION:
+        logger.warning("SECRET_KEY is not set in production environment; generating ephemeral key.")
+        _env_secret_key = secrets.token_hex(32)
+    else:
+        _env_secret_key = "tnea-dev-local-session-key-change-in-prod"
+
+app.config["SECRET_KEY"] = _env_secret_key
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+_cookie_secure_env = os.environ.get("SESSION_COOKIE_SECURE", "").strip().lower()
+app.config["SESSION_COOKIE_SECURE"] = (
+    (_cookie_secure_env == "true") if _cookie_secure_env in ("true", "false") else IS_PRODUCTION
+)
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
+app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024  # 12 MB request cap
+
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -109,14 +160,50 @@ DATABASE = os.path.join(
 
 app.config["DATABASE"] = DATABASE
 
-# Initialize Auth Database Table
+# Initialize Auth & User Tables (PostgreSQL in production, SQLite locally)
 init_auth_db()
+
+# --------------------------------------------------
+# Rate Limiter & CSRF Protection Helpers
+# --------------------------------------------------
+
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[str, deque] = defaultdict(deque)
+
+
+def _get_client_ip() -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return forwarded or request.remote_addr or "unknown"
+
+
+def _is_rate_limited(bucket_key: str, limit: int, window_seconds: int) -> bool:
+    if app.config.get("TESTING"):
+        return False
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _RATE_LOCK:
+        dq = _RATE_BUCKETS[bucket_key]
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            return True
+        dq.append(now)
+        return False
+
+
+def get_csrf_token() -> str:
+    token = session.get("_csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["_csrf_token"] = token
+    return token
+
 
 # --------------------------------------------------
 # Secure Document Vault Configuration (Premium Only)
 # --------------------------------------------------
 
-VAULT_STORAGE_DIR = os.path.join(BASE_DIR, "storage", "vault")
+VAULT_STORAGE_DIR = str(LOCAL_VAULT_DIR)
 os.makedirs(VAULT_STORAGE_DIR, exist_ok=True)
 
 MAX_DOCUMENT_SIZE = 10 * 1024 * 1024  # 10 MB per document
@@ -286,20 +373,9 @@ def _validate_vault_file(file_obj):
 
 def _remove_vault_file_from_disk(storage_key: str):
     """
-    Safely removes a document file from the private vault storage directory.
-    Prevents path traversal by resolving canonical paths.
+    Safely removes a document file from the configured private vault storage backend.
     """
-    if not storage_key:
-        return
-    safe_name = os.path.basename(storage_key)
-    file_path = os.path.join(VAULT_STORAGE_DIR, safe_name)
-    resolved_path = os.path.abspath(file_path)
-    vault_base = os.path.abspath(VAULT_STORAGE_DIR)
-    if resolved_path.startswith(vault_base) and os.path.exists(resolved_path):
-        try:
-            os.remove(resolved_path)
-        except OSError:
-            pass
+    remove_vault_file(storage_key)
 
 
 
@@ -309,6 +385,7 @@ def _remove_vault_file_from_disk(storage_key: str):
 
 @app.context_processor
 def inject_user():
+    csrf_tok = get_csrf_token()
     user_id = session.get("user_id")
     if user_id:
         user = get_user_by_id(user_id)
@@ -316,6 +393,7 @@ def inject_user():
             # Sync session premium flag with database ground truth
             session["is_premium"] = user["is_premium"]
             return {
+                "csrf_token": lambda: csrf_tok,
                 "current_user": {
                     "id": user["id"],
                     "name": user["name"],
@@ -325,6 +403,7 @@ def inject_user():
                 }
             }
     return {
+        "csrf_token": lambda: csrf_tok,
         "current_user": {
             "id": None,
             "name": None,
@@ -339,26 +418,91 @@ def inject_user():
 # Auth Helper & Decorators (Critical Product Flow)
 # --------------------------------------------------
 
-PUBLIC_ENDPOINTS = {"login", "register", "static"}
+PUBLIC_ENDPOINTS = {"login", "register", "health", "static"}
 
 
 @app.before_request
 def require_login_for_visitors():
     """
-    CRITICAL PRODUCT FLOW:
-    A new visitor must first be required to Login or Create an Account.
-    Publicly allowed endpoints: login, register, static files.
-    All other views require authentication.
+    CRITICAL PRODUCT FLOW & SECURITY GUARD:
+    1. Enforces CSRF validation on state-changing requests in production / browser sessions.
+    2. Requires visitors to Login or Create an Account before accessing protected views.
+    Publicly allowed endpoints: login, register, health, static files.
     """
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        if not app.config.get("TESTING") and app.config.get("WTF_CSRF_ENABLED", True) is not False:
+            session_csrf = session.get("_csrf_token")
+            has_browser_origin = bool(request.headers.get("Origin") or request.headers.get("Referer"))
+            if IS_PRODUCTION or has_browser_origin or app.config.get("ENFORCE_CSRF"):
+                sent_csrf = (
+                    request.headers.get("X-CSRFToken")
+                    or request.form.get("csrf_token")
+                    or ""
+                )
+                if not session_csrf or not sent_csrf or not hmac.compare_digest(str(sent_csrf), str(session_csrf)):
+                    if request.is_json or request.path.startswith("/api/") or "/assistant/" in request.path:
+                        return jsonify({"status": "error", "message": "CSRF token missing or invalid. Please refresh the page."}), 403
+                    return "Forbidden: CSRF validation failed. Please refresh the page and try again.", 403
+
     endpoint = request.endpoint
     if endpoint is None:
         return
-    # Allow static assets and authentication endpoints
+    # Allow static assets, health check, and authentication endpoints
     if endpoint in PUBLIC_ENDPOINTS or endpoint.startswith("static"):
         return
     # If unauthenticated, redirect to login with destination preservation
     if not session.get("user_id"):
+        if request.is_json or request.path.startswith("/api/"):
+            return jsonify({"status": "unauthenticated", "message": "Please sign in to proceed."}), 401
         return redirect(url_for("login", next=request.url))
+
+
+@app.after_request
+def apply_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
+
+
+@app.route("/health", methods=["GET"])
+def health():
+    """Lightweight readiness/liveness health check endpoint for Render and monitoring."""
+    try:
+        db_status = check_db_health()
+        is_ok = db_status.get("reference_db") == "ok" and db_status.get("user_db") == "ok"
+        payload = {
+            "status": "healthy" if is_ok else "degraded",
+            "reference_db": db_status.get("reference_db"),
+            "user_db": db_status.get("user_db"),
+            "vault_backend": get_vault_backend_name(),
+        }
+        return jsonify(payload), (200 if is_ok else 503)
+    except Exception:
+        logger.exception("Health check failed")
+        return jsonify({"status": "unhealthy"}), 503
+
+
+@app.errorhandler(404)
+def handle_404(err):
+    if request.is_json or request.path.startswith("/api/"):
+        return jsonify({"status": "error", "message": "Resource not found."}), 404
+    return render_template("error.html", error_code=404, error_title="Page Not Found", error_message="The page you requested could not be found."), 404
+
+
+@app.errorhandler(413)
+def handle_413(err):
+    if request.is_json or request.path.startswith("/api/"):
+        return jsonify({"status": "error", "message": "Uploaded payload exceeds the maximum allowed size."}), 413
+    return render_template("error.html", error_code=413, error_title="File Too Large", error_message="The uploaded file exceeds the maximum allowed size limit."), 413
+
+
+@app.errorhandler(500)
+def handle_500(err):
+    logger.exception("Unhandled server error on %s", request.path)
+    if request.is_json or request.path.startswith("/api/"):
+        return jsonify({"status": "error", "message": "An unexpected server error occurred. Please try again later."}), 500
+    return render_template("error.html", error_code=500, error_title="Server Error", error_message="Something went wrong on our end. Please try again in a moment."), 500
 
 
 def login_required(f):
@@ -416,6 +560,13 @@ def register():
     next_url = request.args.get("next") or request.form.get("next") or ""
 
     if request.method == "POST":
+        if _is_rate_limited(f"auth_register:{_get_client_ip()}", limit=20, window_seconds=300):
+            return render_template(
+                "register.html",
+                error="Too many registration attempts. Please wait a few minutes and try again.",
+                next_url=next_url
+            ), 429
+
         name = request.form.get("name", "").strip()
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
@@ -496,6 +647,13 @@ def login():
     next_url = request.args.get("next") or request.form.get("next") or ""
 
     if request.method == "POST":
+        if _is_rate_limited(f"auth_login:{_get_client_ip()}", limit=25, window_seconds=300):
+            return render_template(
+                "login.html",
+                error="Too many sign-in attempts. Please wait a few minutes and try again.",
+                next_url=next_url
+            ), 429
+
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
 
@@ -696,22 +854,21 @@ def premium_view():
 def api_payment_create_order():
     """
     Server-side order creation for ₹200 Premium Access.
+    Always enforces the canonical server-side price (₹200 INR).
     """
     user_id = session.get("user_id")
-    data = request.get_json() or {}
-    amount = float(data.get("amount", 200.0))
-    currency = str(data.get("currency", "INR")).upper()
+    amount = 200.0
+    currency = "INR"
 
-    import uuid
     order_id = f"order_{uuid.uuid4().hex[:12].upper()}"
 
-    res = create_payment_order(user_id=user_id, order_id=order_id, amount=amount, currency=currency)
+    create_payment_order(user_id=user_id, order_id=order_id, amount=amount, currency=currency)
     return jsonify({
         "status": "success",
         "order_id": order_id,
         "amount": amount,
         "currency": currency,
-        "key_id": "rzp_test_tnea2026mock"
+        "key_id": os.environ.get("RAZORPAY_KEY_ID", "rzp_test_tnea2026mock")
     })
 
 
@@ -732,6 +889,20 @@ def api_payment_verify():
 
     if not order_id:
         return jsonify({"status": "error", "message": "Order ID is required for verification."}), 400
+
+    razorpay_secret = os.environ.get("RAZORPAY_KEY_SECRET", "").strip()
+    if razorpay_secret:
+        if not payment_id or not signature:
+            return jsonify({"status": "error", "message": "Payment signature verification failed."}), 400
+        expected_sig = hmac.new(
+            razorpay_secret.encode("utf-8"),
+            f"{order_id}|{payment_id}".encode("utf-8"),
+            hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(expected_sig, signature):
+            return jsonify({"status": "error", "message": "Invalid payment signature."}), 400
+    elif os.environ.get("DISABLE_DEMO_PAYMENT", "").strip().lower() == "true":
+        return jsonify({"status": "error", "message": "Payment gateway secret is not configured."}), 503
 
     # Execute server-side verification and activation
     success = verify_and_activate_premium(
@@ -810,6 +981,15 @@ def career_assistant_view():
 @premium_required
 def career_assistant_chat():
     user_id = session.get("user_id")
+
+    per_min_limit = int(os.environ.get("AI_RATE_LIMIT_PER_MIN", "15"))
+    per_day_limit = int(os.environ.get("AI_RATE_LIMIT_PER_DAY", "120"))
+    if _is_rate_limited(f"ai_min:{user_id}", limit=per_min_limit, window_seconds=60) or _is_rate_limited(f"ai_day:{user_id}", limit=per_day_limit, window_seconds=86400):
+        return jsonify({
+            "status": "error",
+            "message": "AI request rate limit reached. Please wait a moment before sending another message."
+        }), 429
+
     data = request.get_json() or {}
     raw_message = str(data.get("message", "")).strip()
     conv_id_raw = data.get("conversation_id")
@@ -1287,13 +1467,12 @@ def api_upload_vault_document():
 
     # Generate isolated random storage key
     storage_key = f"{uuid.uuid4().hex}_{user_id}.{safe_ext}"
-    target_path = os.path.join(VAULT_STORAGE_DIR, storage_key)
 
     try:
-        with open(target_path, "wb") as f:
-            f.write(file_bytes)
-    except Exception as e:
-        return jsonify({"status": "error", "message": "Failed to store file securely on disk."}), 500
+        save_vault_file(storage_key, file_bytes, mime_type)
+    except Exception:
+        logger.exception("Failed to store vault file for user_id=%s", user_id)
+        return jsonify({"status": "error", "message": "Failed to store file securely."}), 500
 
     # Save to database
     try:
@@ -1307,7 +1486,7 @@ def api_upload_vault_document():
         )
         # Clean up replaced old file if one existed
         if res.get("old_storage_key"):
-            _remove_vault_file_from_disk(res["old_storage_key"])
+            remove_vault_file(res["old_storage_key"])
 
         doc = res["document"]
         return jsonify({
@@ -1323,9 +1502,10 @@ def api_upload_vault_document():
                 "updated_at": doc["updated_at"]
             }
         })
-    except Exception as e:
+    except Exception:
+        logger.exception("Failed to record document metadata for user_id=%s", user_id)
         # Clean up newly written file if database transaction fails
-        _remove_vault_file_from_disk(storage_key)
+        remove_vault_file(storage_key)
         return jsonify({"status": "error", "message": "Failed to record document metadata in database."}), 500
 
 
@@ -1343,16 +1523,16 @@ def api_view_vault_document(doc_id):
     if not doc:
         return jsonify({"status": "error", "message": "Document not found or access denied."}), 404
 
-    safe_name = os.path.basename(doc["storage_key"])
-    file_path = os.path.join(VAULT_STORAGE_DIR, safe_name)
-    resolved_path = os.path.abspath(file_path)
-    vault_base = os.path.abspath(VAULT_STORAGE_DIR)
+    try:
+        file_bytes = read_vault_file(doc["storage_key"])
+    except ValueError:
+        file_bytes = None
 
-    if not resolved_path.startswith(vault_base) or not os.path.exists(resolved_path):
+    if file_bytes is None:
         return jsonify({"status": "error", "message": "Stored document file could not be found."}), 404
 
     response = make_response(send_file(
-        resolved_path,
+        io.BytesIO(file_bytes),
         mimetype=doc["mime_type"],
         as_attachment=False,
         download_name=doc["original_filename"]
@@ -1376,16 +1556,16 @@ def api_download_vault_document(doc_id):
     if not doc:
         return jsonify({"status": "error", "message": "Document not found or access denied."}), 404
 
-    safe_name = os.path.basename(doc["storage_key"])
-    file_path = os.path.join(VAULT_STORAGE_DIR, safe_name)
-    resolved_path = os.path.abspath(file_path)
-    vault_base = os.path.abspath(VAULT_STORAGE_DIR)
+    try:
+        file_bytes = read_vault_file(doc["storage_key"])
+    except ValueError:
+        file_bytes = None
 
-    if not resolved_path.startswith(vault_base) or not os.path.exists(resolved_path):
+    if file_bytes is None:
         return jsonify({"status": "error", "message": "Stored document file could not be found."}), 404
 
     response = make_response(send_file(
-        resolved_path,
+        io.BytesIO(file_bytes),
         mimetype=doc["mime_type"],
         as_attachment=True,
         download_name=doc["original_filename"]
@@ -1401,7 +1581,7 @@ def api_download_vault_document(doc_id):
 @premium_required
 def api_delete_vault_document(doc_id):
     """
-    Deletes a student's own document and cleans up the stored file from disk.
+    Deletes a student's own document and cleans up the stored file from storage.
     Enforces authenticated user ownership.
     """
     user_id = session.get("user_id")
@@ -1410,7 +1590,7 @@ def api_delete_vault_document(doc_id):
     if not deleted:
         return jsonify({"status": "error", "message": "Document not found or access denied."}), 404
 
-    _remove_vault_file_from_disk(deleted["storage_key"])
+    remove_vault_file(deleted["storage_key"])
 
     return jsonify({
         "status": "success",
@@ -1542,12 +1722,29 @@ def recommend_route():
             year=year
         )
 
-    except Exception as e:
-        print("=" * 60)
-        print("ERROR:")
-        print(e)
-        print("=" * 60)
-        raise
+    except (KeyError, ValueError, TypeError):
+        districts = get_all_districts()
+        branches = get_all_branches()
+        return render_template(
+            "planner.html",
+            districts=districts,
+            branches=branches,
+            communities=["OC", "BC", "BCM", "MBC", "SC", "SCA", "ST"],
+            years=[2025, 2024, 2023],
+            validation_error="Please provide valid cutoff, community, branch, and year inputs."
+        ), 400
+    except Exception:
+        logger.exception("Error generating recommendations")
+        districts = get_all_districts()
+        branches = get_all_branches()
+        return render_template(
+            "planner.html",
+            districts=districts,
+            branches=branches,
+            communities=["OC", "BC", "BCM", "MBC", "SC", "SCA", "ST"],
+            years=[2025, 2024, 2023],
+            validation_error="Unable to generate recommendations right now. Please try again."
+        ), 500
     # ==================================================
 # COLLEGE SEARCH
 # ==================================================
@@ -2114,8 +2311,11 @@ def trend():
 # ==================================================
 
 if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    host = os.environ.get("HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
+    debug_mode = os.environ.get("FLASK_DEBUG", "false").strip().lower() == "true"
     app.run(
-        debug=True,
-        host="127.0.0.1",
-        port=5000
+        debug=debug_mode,
+        host=host,
+        port=port
     )

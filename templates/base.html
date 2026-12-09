@@ -4,6 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>{% block title %}TNEA Career Insight Navigator{% endblock %}</title>
     <link rel="icon" type="image/jpeg" href="{{ url_for('static', filename='images/favicon.jpg') }}?v=1">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -191,6 +192,27 @@
 </footer>
 
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+(function() {
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    const csrfToken = meta ? meta.getAttribute('content') : '';
+    if (csrfToken && window.fetch) {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = function(resource, init) {
+            init = init || {};
+            const method = (init.method || 'GET').toUpperCase();
+            if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+                const headers = new Headers(init.headers || {});
+                if (!headers.has('X-CSRFToken')) {
+                    headers.set('X-CSRFToken', csrfToken);
+                }
+                init = Object.assign({}, init, { headers: headers });
+            }
+            return origFetch(resource, init);
+        };
+    }
+})();
+</script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 <script src="{{ url_for('static', filename='js/planner.js') }}"></script>
 <script src="{{ url_for('static', filename='js/search.js') }}"></script>
