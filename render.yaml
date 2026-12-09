@@ -5,6 +5,7 @@ services:
     repo: https://github.com/sanjisenthil15/TNEA-Project
     branch: main
     autoDeployTrigger: checksPass
+    region: singapore
     plan: free
     buildCommand: pip install -r requirements.txt && python scripts/ingest_knowledge.py
     startCommand: gunicorn -c gunicorn.conf.py app:app
